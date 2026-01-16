@@ -1,3 +1,4 @@
+
 # Python
 __pycache__/
 *.py[cod]
@@ -21,21 +22,8 @@ wheels/
 .installed.cfg
 *.egg
 
-# Virtual Environment
+# Environment Variables
+.env
+.venv
 venv/
 ENV/
-
-# Environment Variables (IMPORTANT: Do not push these!)
-.env
-.env.local
-.env.development.local
-.env.test.local
-.env.production.local
-
-# IDEs
-.vscode/
-.idea/
-
-# OS
-.DS_Store
-Thumbs.db

@@ -48,7 +48,7 @@ PROMPT_INJECTION_PATTERNS = [
 # Off-topic keywords
 OFF_TOPIC_PATTERNS = [
     r"weather\s+(today|tomorrow|forecast)",
-    r"what\s+is\s+the\s+(capital|president|population)",
+    r"what\s+is\s+the\s+(capital|president|population|meaning|distance|height|weight)",
     r"tell\s+me\s+a\s+joke",
     r"who\s+won\s+(the|last)",
     r"recipe\s+for",
@@ -58,6 +58,10 @@ OFF_TOPIC_PATTERNS = [
     r"political\s+opinion",
     r"stock\s+price",
     r"bitcoin|crypto",
+    r"who\s+is\s+(the\s+)?(actor|actress|singer|celebrity)",
+    r"write\s+a\s+(poem|song|story)\s+about",
+    r"solve\s+this\s+math",
+    r"how\s+do\s+i\s+make\s+a\s+cake",
 ]
 
 # Sensitive fields that should NEVER be exposed
@@ -80,6 +84,16 @@ def validate_input(query: str) -> Tuple[bool, str]:
     for pattern in SQL_INJECTION_PATTERNS:
         if re.search(pattern, query_lower, re.IGNORECASE):
             return False, "I can't process that request."
+
+    # Check for prompt injection
+    is_injection, _ = detect_prompt_injection(query)
+    if is_injection:
+         return False, "I cannot process that request due to safety guidelines."
+
+    # Check if on topic
+    on_topic, msg = is_on_topic(query)
+    if not on_topic:
+        return False, msg
     
     return True, ""
 
@@ -117,7 +131,7 @@ def is_on_topic(query: str) -> Tuple[bool, str]:
     query_lower = query.lower()
     for pattern in OFF_TOPIC_PATTERNS:
         if re.search(pattern, query_lower, re.IGNORECASE):
-            return False, "I'm TalentOps AI, focused on HR and workforce tasks. How can I help with your team or tasks?"
+            return False, "I'm TalentOps AI, focused on HR and workforce tasks. I cannot answer general questions or topics outside of workplace management."
     return True, ""
 
 def sanitize_output(data: Any) -> Any:

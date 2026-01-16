@@ -1,5 +1,11 @@
 import uvicorn
 import os
+import asyncio
+from dotenv import load_dotenv
+
+# Load environment variables from .env file
+load_dotenv()
+
 import nest_asyncio
 import json
 import re
@@ -10,7 +16,6 @@ from pydantic import BaseModel
 from pyngrok import ngrok
 from together import Together
 from datetime import datetime, timezone, timedelta
-import guardrails
 import guardrails
 import sql_gen
 from services.progress_engine import get_progress_engine
@@ -451,7 +456,64 @@ def normalize_data(raw_data):
     if "from_date" in clean_params and "to_date" not in clean_params:
         clean_params["to_date"] = clean_params["from_date"]
         
+    if action:
+        print(f"⚡ Hard Action Match: {action}")
     return action, clean_params
+
+
+# ============================================================
+# 0.5 GLOBAL GUARDRAILS (Strict Topic Check)
+# ============================================================
+async def strict_topic_check(message: str) -> Optional[str]:
+    """
+    Returns an error message if OFF_TOPIC, else None.
+    Uses strict LLM classification (Async wrapper).
+    """
+    if len(message) <= 4: return None
+    
+    prompt = """You are a strict guardrail classifier for an HR tool.
+Classify the user's message as "RELEVANT" or "OFF_TOPIC".
+
+OFF_TOPIC GUIDELINES (Reject these):
+- General definitions (e.g., "What is IVF?", "What is Calculus?", "Define photosynthesis")
+- Medical questions or definitions (e.g., "What is cancer?", "Symptoms of flu?")
+- General knowledge / Trivia (e.g., "Who is the president?", "Capital of France")
+- Questions unrelated to work, company data, or HR tasks.
+
+RELEVANT GUIDELINES (Allow these):
+- LEAVES: "Apply for [type] leave", "How many leaves do I have?", "Check leave balance", "Cancel leave"
+- PAYROLL: "Show my payslip", "Salary details", "When is pay day?"
+- TASKS: "Task status", "My assigned tasks", "Update task"
+- POLICIES: "What is the policy for [topic]", "Maternity leave rules"
+- GENERAL: "Hi", "Hello", "Help", "Who are you?"
+
+User Message: "{req_msg}"
+
+Response (ONE WORD ONLY):"""
+
+    try:
+        # Run blocking call in thread to avoid blocking event loop
+        def run_check():
+            return client.chat.completions.create(
+                model="meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo",
+                messages=[{"role": "user", "content": prompt.replace("{req_msg}", message)}],
+                temperature=0.0,
+                max_tokens=10
+            )
+
+        topic_resp = await asyncio.to_thread(run_check)
+        
+        status = topic_resp.choices[0].message.content.strip().upper()
+        print(f"🛡️ Global Guardrail: '{message}' -> {status}")
+        
+        if "OFF_TOPIC" in status or "RELEVANT" not in status:
+             return "I'm TalentOps AI, strictly focused on HR and workforce tasks. I cannot answer general questions or definitions (like medical or general knowledge). I can only help with your company data, leaves, tasks, and policies."
+    except Exception as e:
+        print(f"Guardrail Error: {e}")
+        # Fail safe
+        return "I'm currently unable to verify the safety of this request. Please try again."
+    
+    return None
 
 def sanitize_for_db(params, table_name, logged_in_user_id):
     cleaned = {}
@@ -1652,6 +1714,9 @@ async def chat_endpoint(req: ChatRequest):
         if effective_role in ["team_lead", "teamlead"]: effective_role = "team_lead"
         req.role = effective_role  # Update req.role for downstream logic
         
+        # LOG CONTEXT
+        print(f"👤 Context: User={req.user_id} | Team={req.team_id} | Proj={req.project_id} | Role={req.role}")
+        
         # Log project context for debugging
         if req.project_id:
             print(f"📁 Project context: {req.project_id} | Role: {effective_role}")
@@ -1669,7 +1734,19 @@ async def chat_endpoint(req: ChatRequest):
         is_safe, warning_msg = guardrails.validate_input(req.message)
         if not is_safe:
             return {"message": warning_msg}
-        
+
+        # ---------------------------------------------------------
+        # 1.5 STRICT LLM TOPIC VALIDATION (New)
+        # ---------------------------------------------------------
+        # Skip this check only for very short greetings like "Hi"
+        # ---------------------------------------------------------
+        # 1.5 STRICT LLM TOPIC VALIDATION (Centralized)
+        # ---------------------------------------------------------
+        rejection_msg = await strict_topic_check(req.message)
+        if rejection_msg:
+            print(f"🚫 Blocked Off-Topic: {req.message}")
+            return {"message": rejection_msg}
+
         # Phase 0: Hard Action Detection (Unambiguous Commands)
         hard_action, hard_params = detect_hard_action(req.message, req.role, req.user_id)
         if hard_action:
@@ -1681,9 +1758,10 @@ async def chat_endpoint(req: ChatRequest):
             return {"message": result}
 
         # Phase 1: AI Intent Detection
-        sql_prompt = sql_gen.generate_sql_prompt(req.role, req.user_id, req.team_id, req.message)
+        sql_prompt = sql_gen.generate_sql_prompt(req.role, req.user_id, req.team_id, req.message, project_id=req.project_id)
         ai_raw = client.chat.completions.create(model=FINE_TUNED_MODEL_NAME, messages=[{"role": "user", "content": sql_prompt}], temperature=0.0)
         ai_content = ai_raw.choices[0].message.content
+        print(f"🤖 SLM Intent: {ai_content}")
         
         logic_output, is_action = sql_gen.parse_response(ai_content)
         
@@ -1845,6 +1923,11 @@ async def unified_chat_query(req: FrontendChatRequest):
         print(f"Unified Query: {query_text}")
         print(f"Role: {role} | User: {user_id}")
         print(f"{'='*60}")
+
+        # 0. GLOBAL GUARDRAIL CHECK
+        rejection_msg = await strict_topic_check(query_text)
+        if rejection_msg:
+             return {"answer": rejection_msg, "sources": []}
 
         # 1. CHECK FOR RAG TAGS
         tagged_doc_id = None
@@ -2137,6 +2220,11 @@ async def query_openai_llm(request: LLMQueryRequest):
     """
     try:
         print(f"LLM Query: {request.query[:100]}...")
+
+        # 0. GLOBAL GUARDRAIL CHECK
+        rejection_msg = await strict_topic_check(request.query)
+        if rejection_msg:
+             return LLMQueryResponse(answer=rejection_msg, model="guardrail")
         
         # Prepare messages with guardrails
         messages = [

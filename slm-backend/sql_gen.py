@@ -60,7 +60,7 @@ TABLE project_analytics:
   - id (uuid), project_id (uuid), month (text), budget (numeric), spend (numeric), revenue (numeric)
 """
 
-def generate_sql_prompt(user_role: str, user_id: str, team_id: str, user_query: str) -> str:
+def generate_sql_prompt(user_role: str, user_id: str, team_id: str, user_query: str, project_id: str = None) -> str:
     today_str = date.today().isoformat()
     
     return f"""SYSTEM PROMPT — TALENTOPS ROLE-BASED CHATBOT BEHAVIOR
@@ -97,7 +97,7 @@ CANNOT: View team/company data, approve anything, assign tasks.
 
 {SCHEMA_DESCRIPTION}
 
-USER ROLE: {user_role}, ID: {user_id}, TEAM: {team_id}. TODAY: {today_str}.
+USER ROLE: {user_role}, ID: {user_id}, TEAM: {team_id}, PROJECT: {project_id}. TODAY: {today_str}.
 USER REQUEST: "{user_query}"
 
 INTENT DETECTION (Prefer JSON for actions that CHANGE data, prefer SQL for VIEWING data):
