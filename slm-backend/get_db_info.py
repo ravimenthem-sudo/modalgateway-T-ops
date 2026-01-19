@@ -2,11 +2,21 @@ import requests
 import re
 import json
 
-# Extract URL and Key from server.py
-with open('server.py', 'r', encoding='utf-8') as f:
-    content = f.read()
-    url = re.search(r'SUPABASE_URL\s*=\s*[\"\'](.*?)[\"\']', content).group(1)
-    key = re.search(r'SUPABASE_KEY\s*=\s*[\"\'](.*?)[\"\']', content).group(1)
+import os
+from dotenv import load_dotenv
+
+# Load env variables
+load_dotenv()
+url = os.getenv("SUPABASE_URL", "https://ppptzmmecvjuvbulvddh.supabase.co")
+key = os.getenv("SUPABASE_KEY")
+
+if not key:
+    load_dotenv(os.path.join(os.path.dirname(os.path.dirname(__file__)), '.env'))
+    key = os.getenv("SUPABASE_KEY")
+
+if not key:
+    print("Error: SUPABASE_KEY not found in environment")
+    exit(1)
 
 headers = {
     "apikey": key,

@@ -1,8 +1,11 @@
-import requests
-import json
+import os
+from dotenv import load_dotenv
 
-SUPABASE_URL = "https://ppptzmmecvjuvbulvddh.supabase.co"
-SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBwcHR6bW1lY3ZqdXZidWx2ZGRoIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc2MzY0NDU5OSwiZXhwIjoyMDc5MjIwNTk5fQ.xR215A_WvpdLKoJQt20FQYaQFSBBchTxh2Mb-fX2-s4"
+load_dotenv()
+SUPABASE_KEY = os.getenv("SUPABASE_KEY")
+if not SUPABASE_KEY:
+    load_dotenv(os.path.join(os.path.dirname(os.path.dirname(__file__)), '.env'))
+    SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 
 tables_to_check = ["departments", "teams", "timesheets"]
 headers = {

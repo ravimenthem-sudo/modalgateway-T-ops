@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__)
 # =============================================================================
 TOGETHER_API_KEY = os.getenv("TOGETHER_API_KEY")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-SUPABASE_URL = os.getenv("SUPABASE_URL", "https://ppptzmmecvjuvbulvddh.supabase.co")
+SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY") or SUPABASE_KEY
 PORT = int(os.getenv("PORT", 8035))
@@ -130,6 +130,10 @@ class SimpleSupabaseQuery:
         self.params[f"{column}"] = f"eq.{value}"
         return self
 
+    def neq(self, column, value):
+        self.params[f"{column}"] = f"neq.{value}"
+        return self
+
     def ilike(self, column, value):
         self.params[f"{column}"] = f"ilike.{value}"
         return self
@@ -200,7 +204,7 @@ async def slm_chat(request: SLMQueryRequest):
         
         # Call Together AI for intent parsing
         system_prompt = """You are a workplace assistant. Parse the user's request and return a JSON object with:
-        - action: The action to perform (e.g., "clock_in", "apply_leave", "get_tasks", "create_task", "greeting", "chat")
+        - action: The action to perform (e.g., "clock_in", "apply_leave", "get_tasks", "create_task", "greeting", "chat", "get_attendance")
         - parameters: Any relevant parameters extracted from the query
         
         Return ONLY valid JSON, no explanation."""
@@ -219,7 +223,6 @@ async def slm_chat(request: SLMQueryRequest):
         
         # Try to parse JSON from response
         try:
-            # Clean up the response
             json_match = re.search(r'\{.*\}', ai_response, re.DOTALL)
             if json_match:
                 parsed = json.loads(json_match.group())
@@ -230,20 +233,155 @@ async def slm_chat(request: SLMQueryRequest):
         except:
             action = "chat"
             parsed = {}
+
+        # --- DATA FETCHING (Enhanced) ---
+        data_context = ""
         
-        # Generate a friendly response
+        # 1. TASKS
+        if action == "get_tasks" or "task" in query.lower():
+            try:
+                t_query = supabase.table("tasks").select("title, status, due_date, assigned_to_name")
+                
+                # MANAGER LOGIC: If asking for "tasks of", "team", "everyone", or specific person
+                triggers = ["team", "everyone", "all", "project", "member", "tasks of", "task of", "assigned to", "status of", "who", "working on"]
+                is_team_query = any(w in query.lower() for w in triggers)
+                
+                # If the user explicitly asks about someone else (simple heuristic: query length > 0 and doesn't contain "my")
+                if "my " not in query.lower() and " i " not in query.lower() and "me" not in query.lower():
+                     if any(name_part in query.lower() for name_part in ["tasks", "work"]):
+                          is_team_query = True
+
+                if not is_team_query:
+                    # Default: Show only my tasks
+                    t_query = t_query.eq("assigned_to", user_id)
+                else:
+                    # Contextually filter by project if available to avoid leaking other projects' data
+                    if request.project_id:
+                         t_query = t_query.eq("project_id", request.project_id)
+
+                # Filter completed unless asked
+                if "completed" not in query.lower() and "history" not in query.lower():
+                    # t_query = t_query.neq("status", "Completed") 
+                    # Do python filtering instead for safety
+                    pass
+                    
+                tasks = t_query.limit(100).execute().data
+                
+                # Python-side filtering for robustness
+                filtered_tasks = []
+                target_name_lower = None
+                
+                for t in tasks:
+                    s = str(t.get('status', '')).lower()
+                    
+                    # 1. Filter Completed
+                    # SHOW ALL if query contains: "completed", "history", "total", "all", "count"
+                    show_all = any(w in query.lower() for w in ["completed", "history", "total", "all", "count"])
+                    
+                    if not show_all:
+                        if s == 'completed':
+                            continue
+                            
+                    filtered_tasks.append(t)
+                
+                if filtered_tasks:
+                    # Format with Assignee Name for managers
+                    task_list = "\n".join([f"- {t.get('title')} (Status: {t.get('status')}, Due: {t.get('due_date')}, Assigned: {t.get('assigned_to_name') or 'Unassigned'})" for t in filtered_tasks])
+                    data_context = f"Here are the tasks found in the database:\n{task_list}"
+                else:
+                    data_context = "No tasks found matching the criteria."
+            except Exception as e:
+                data_context = f"Error fetching tasks: {e}"
+
+        # 2. TEAMS / MEMBERS (New)
+        elif action == "get_team_members" or any(w in query.lower() for w in ["team members", "who is in my team", "people in my team", "team count"]):
+            try:
+                if request.project_id:
+                    # Join project_members with profiles to get names
+                    tm_query = supabase.table("project_members").select("user_id, profiles(full_name, role, email)").eq("project_id", request.project_id)
+                    members = tm_query.execute().data
+                    
+                    if members:
+                        m_list = []
+                        for m in members:
+                            profile = m.get("profiles")
+                            if profile:
+                                name = profile.get("full_name") or "Unknown"
+                                role = profile.get("role") or "Member"
+                                m_list.append(f"- {name} ({role})")
+                        
+                        data_context = f"Here are the team members in this project:\n" + "\n".join(m_list)
+                    else:
+                        data_context = "No team members found for this project."
+                else:
+                    data_context = "I couldn't identify your project context to fetch team members."
+            except Exception as e:
+                data_context = f"Error fetching team members: {e}"
+
+        # 3. ATTENDANCE
+        elif action == "get_attendance" or "attendance" in query.lower():
+            try:
+                a_query = supabase.table("attendance").select("*")
+                # Similar manager logic could apply here, but keeping simple for now
+                if "team" not in query.lower():
+                     a_query = a_query.eq("employee_id", user_id)
+                
+                recs = a_query.order("date", desc=True).limit(5).execute().data
+                
+                if recs:
+                    att_list = "\n".join([f"- {r.get('date')}: In {r.get('clock_in')} - Out {r.get('clock_out')}" for r in recs])
+                    data_context = f"Here are the attendance records:\n{att_list}"
+                else:
+                    data_context = "No attendance records found."
+            except Exception as e:
+                data_context = f"Error fetching attendance: {e}"
+
+        # 3. LEAVES (New)
+        elif action == "get_pending_leaves" or "leave" in query.lower():
+            try:
+                l_query = supabase.table("leaves").select("from_date, to_date, reason, status, employee_id") # Join with profile to get name if possible, or just ID
+                
+                if "team" not in query.lower() and "everyone" not in query.lower():
+                    l_query = l_query.eq("employee_id", user_id)
+                
+                leaves = l_query.order("from_date", desc=True).limit(10).execute().data
+                
+                if leaves:
+                    l_list = "\n".join([f"- {l.get('reason')} ({l.get('from_date')} to {l.get('to_date')}) - Status: {l.get('status')}" for l in leaves])
+                    data_context = f"Here are the leave records:\n{l_list}"
+                else:
+                     data_context = "No leave records found."
+            except Exception as e:
+                data_context = f"Error fetching leaves: {e}"
+        
+        # Generate a friendly response WITH DATA
+        response_prompt = """You are a helpful workplace assistant. 
+        IMPORTANT: The CONTEXT DATA contains tasks for the ENTIRE PROJECT.
+        1. If the user asks for "my tasks", filter ONLY tasks Assigned to the user (User ID or Name).
+        2. If the user asks for "Tasks of [Name]", filter ONLY tasks Assigned to [Name].
+        3. If the user asks for "Pending", DO NOT show tasks with Status: completed.
+        4. Respond naturally and accurately based STRICTLY on the filtered data."""
+        if data_context:
+            response_prompt += f"\n\nCONTEXT DATA:\n{data_context}\n\nUse this data to answer the user's question accurately."
+
         friendly_response = together_client.chat.completions.create(
             model="meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo",
             messages=[
-                {"role": "system", "content": "You are a helpful workplace assistant. Respond naturally and helpfully."},
+                {"role": "system", "content": response_prompt},
                 {"role": "user", "content": query}
             ],
             temperature=0.7,
             max_tokens=500
         )
         
+        # [CRITICAL FIX] 
+        # Always return action="chat" to ensure the frontend displays the text.
+        action = "chat"
+            
+        final_response = friendly_response.choices[0].message.content
+            
         return SLMQueryResponse(
-            response=friendly_response.choices[0].message.content,
+            response=final_response,
             action=action,
             data=parsed.get("parameters", {})
         )
@@ -323,7 +461,8 @@ async def fetch_user_context(user_id: str) -> Dict[str, Any]:
     
     try:
         # 1. Fetch Basic Profile
-        user_resp = supabase.table("users").select("*").eq("id", user_id).limit(1).execute()
+        # switched to 'profiles' as 'users' returned 404
+        user_resp = supabase.table("profiles").select("*").eq("id", user_id).limit(1).execute()
         if user_resp.data:
             user = user_resp.data[0]
             context["name"] = user.get("full_name") or user.get("name", "User")
@@ -419,10 +558,23 @@ class OrchestratorRequest(BaseModel):
 
 @app.post("/chat")
 @app.post("/orchestrate")
+@app.post("/api/chatbot/query")
+@app.post("/chat")
+@app.post("/orchestrate")
+@app.post("/api/chatbot/query")
 async def orchestrate_query(request: OrchestratorRequest):
     """
     Intelligently routes the query to SLM, RAG, or LLM.
     """
+    logger.info(f"\n{'='*50}")
+    logger.info(f"📥 RECEIVED REQUEST FROM FRONTEND")
+    logger.info(f"🔎 Query: {request.query}")
+    logger.info(f"👤 User ID: {request.user_id}")
+    logger.info(f"🏢 Org ID: {request.org_id}")
+    logger.info(f"📂 Project ID: {request.project_id}")
+    logger.info(f"📝 Context: {request.context}")
+    logger.info(f"{'='*50}\n")
+
     try:
         # 0. Fetch User Context (Personalization)
         user_context = {}
@@ -440,22 +592,31 @@ async def orchestrate_query(request: OrchestratorRequest):
         if not request.org_id and user_context.get("org_id"):
             request.org_id = user_context.get("org_id")
 
-        # 1. Determine Intent using a small, fast LLM call
-        messages = [
-            {"role": "system", "content": ORCHESTRATOR_SYSTEM_PROMPT},
-            {"role": "user", "content": request.query}
-        ]
+        target_system = None
         
-        router_response = openai_client.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=messages,
-            temperature=0,
-            response_format={"type": "json_object"}
-        )
-        
-        routing_decision = json.loads(router_response.choices[0].message.content)
-        target_system = routing_decision.get("system", "llm").lower()
-        
+        # [FORCE OVERRIDE] Document queries should always go to RAG
+        rag_keywords = ["doc", "document", "policy", "handbook", "guide", "manual", "rule", "pdf"]
+        if any(k in request.query.lower() for k in rag_keywords):
+            target_system = "rag"
+            logger.info("⚡ FORCING ROUTING TO [rag] due to keywords.")
+            
+        # 2. If no override, use LLM Router
+        if not target_system:
+            messages = [
+                {"role": "system", "content": ORCHESTRATOR_SYSTEM_PROMPT},
+                {"role": "user", "content": request.query}
+            ]
+            
+            router_response = openai_client.chat.completions.create(
+                model="gpt-4o-mini",
+                messages=messages,
+                temperature=0,
+                response_format={"type": "json_object"}
+            )
+            
+            routing_decision = json.loads(router_response.choices[0].message.content)
+            target_system = routing_decision.get("system", "llm").lower()
+            
         logger.info(f"Orchestrator routed '{request.query}' to [{target_system}]")
         
         # 2. Route to the appropriate handler
@@ -470,11 +631,15 @@ async def orchestrate_query(request: OrchestratorRequest):
                 context=slm_context
             )
             slm_resp = await slm_chat(slm_req)
-            return {
+            
+            result = {
                 "system": "slm",
-                "response": slm_resp if isinstance(slm_resp, str) else slm_resp.response, 
-                "action": slm_resp.action if hasattr(slm_resp, 'action') else None
+                "response": slm_resp.response if hasattr(slm_resp, 'response') else str(slm_resp), 
+                "action": "chat" # FORCE CHAT ACTION GLOBALLY
             }
+            
+            logger.info(f"📤 SENDING RESPONSE TO FRONTEND: {result}")
+            return result
 
         elif target_system == "rag":
             # Call RAG with auto-filled IDs
@@ -635,7 +800,7 @@ async def rag_query(request: RAGQueryRequest):
             "query_embedding": query_vector,
             "match_threshold": 0.5, # Adjust as needed
             "match_count": 5,
-            "filter": {"org_id": request.org_id, "project_id": request.project_id}
+            "filter": {"org_id": request.org_id} # Removed strict project_id filter to allow org-wide docs
         }
         
         rpc_resp = supabase.rpc("match_documents", params).execute()

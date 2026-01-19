@@ -45,7 +45,7 @@ TOGETHER_API_KEY = os.getenv("TOGETHER_API_KEY")
 FINE_TUNED_MODEL_NAME = os.getenv("FINE_TUNED_MODEL_NAME", "ashwadh8888_cc27/Meta-Llama-3.1-8B-Instruct-Reference-talent_ops-e0fe854f") 
 NGROK_AUTHTOKEN = os.getenv("NGROK_AUTHTOKEN")
 
-SUPABASE_URL = os.getenv("SUPABASE_URL", "https://ppptzmmecvjuvbulvddh.supabase.co")
+SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 
