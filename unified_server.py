@@ -10,6 +10,7 @@ import os
 import sys
 import json
 import re
+from datetime import datetime
 from dotenv import load_dotenv
 
 # Load environment variables FIRST
@@ -35,6 +36,13 @@ import io
 # Setup logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+import io
+import PyPDF2
+try:
+    from docx import Document as DocxDocument
+except ImportError:
+    DocxDocument = None
 
 # =============================================================================
 # CONFIGURATION
@@ -170,11 +178,18 @@ class SimpleSupabaseQuery:
             elif self.method == "PATCH":
                 resp = requests.patch(self.url, headers=self.headers, json=self.json_data, params=self.params)
             
-            resp.raise_for_status()
-            return type('Response', (), {'data': resp.json()})()
+            if resp.status_code >= 400:
+                try:
+                    err = resp.json()
+                    err_msg = err.get('message', err.get('details', resp.text))
+                except:
+                    err_msg = resp.text
+                return type('Response', (), {'data': None, 'error': err_msg, 'status_code': resp.status_code})()
+            
+            return type('Response', (), {'data': resp.json(), 'error': None, 'status_code': resp.status_code})()
         except Exception as e:
-            logger.error(f"Supabase Error: {e}")
-            return type('Response', (), {'data': []})()
+            logger.error(f"Supabase Client Error: {e}")
+            return type('Response', (), {'data': None, 'error': str(e), 'status_code': 500})()
 
 supabase = SimpleSupabaseClient(SUPABASE_URL, SUPABASE_KEY)
 
@@ -187,6 +202,7 @@ class SLMQueryRequest(BaseModel):
     user_role: Optional[str] = "consultant"
     team_id: Optional[str] = None
     project_id: Optional[str] = None
+    org_id: Optional[str] = None
     context: Optional[Dict[str, Any]] = None
 
 class SLMQueryResponse(BaseModel):
@@ -200,14 +216,48 @@ async def slm_chat(request: SLMQueryRequest):
     try:
         query = request.query
         user_id = request.user_id
+        org_id = request.org_id
+        project_id = request.project_id
         user_role = request.user_role or "consultant"
         
-        # Call Together AI for intent parsing
-        system_prompt = """You are a workplace assistant. Parse the user's request and return a JSON object with:
-        - action: The action to perform (e.g., "clock_in", "apply_leave", "get_tasks", "create_task", "greeting", "chat", "get_attendance")
-        - parameters: Any relevant parameters extracted from the query
+        # --- 0. EXTRACT CONTEXT (Double Safety) ---
+        if request.context:
+            if not user_id: user_id = request.context.get("user_id")
+            if not org_id: org_id = request.context.get("org_id")
+            if not project_id: project_id = request.context.get("project_id")
+            if not user_role: user_role = request.context.get("role") or "consultant"
+
+        # =========================================================================
+        # INTENT LOCKING: PERSONALIZED BY ROLE & DASHBOARD CONTEXT
+        # =========================================================================
+        system_prompt = f"""You are a professional workplace assistant for TalentOps. 
+        Your primary goal is to parse user intents and route them to specific database actions (SLM).
         
-        Return ONLY valid JSON, no explanation."""
+        SUPPORTED ACTIONS:
+        - Attendance: "clock_in", "clock_out", "get_attendance"
+        - Leaves: "apply_leave", "delete_leave", "get_leaves", "get_leave_balance"
+        - Tasks: "get_tasks", "assign_task" (Parameters: title, assignee_name, description, priority, due_date), "update_task_status" (Parameters: title, status)
+        - Team: "get_team_members", "approve_leave", "reject_leave"
+        - Hiring (Executive/HR): "get_hiring_overview", "get_jobs", "get_candidates"
+        - Projects: "create_project", "update_project_status", "add_member", "remove_member"
+        - Announcements: "post_announcement" (Parameters: headline, target_audience, content)
+        - General: "greeting", "chat" (General conversation)
+
+        CONTEXT:
+        - Current User Role: {user_role}
+        - Current Dashboard Module: {request.context.get("module") if request.context else "unknown"}
+        
+        GUIDE FOR USERS:
+        If you are unable to perform an action or if the user asks for help, show them how to write the request correctly.
+        Example for Task Assignment: 
+        "Assign a task 'Update Documentation' to Ramu Test with priority high and deadline 2026-03-01."
+
+        Return ONLY a valid JSON object:
+        {{
+            "action": "action_name",
+            "parameters": {{ "extracted_key": "extracted_value" }}
+        }}
+        No explanation. STRICT JSON ONLY."""
         
         response = together_client.chat.completions.create(
             model="meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo",
@@ -234,11 +284,141 @@ async def slm_chat(request: SLMQueryRequest):
             action = "chat"
             parsed = {}
 
-        # --- DATA FETCHING (Enhanced) ---
-        data_context = ""
+        # --- REAL DATABASE ACTIONS (MUTATIONS) ---
+        mutations = ["clock_in", "clock_out", "apply_leave", "post_announcement", "assign_task", "update_task_status"]
         
-        # 1. TASKS
-        if action == "get_tasks" or "task" in query.lower():
+        if action in mutations:
+            params = parsed.get("parameters", {})
+            try:
+                today = datetime.now().strftime("%Y-%m-%d")
+                now_time = datetime.now().strftime("%H:%M:%S")
+                
+                if action == "clock_in":
+                    # Check if already clocked in today
+                    check = supabase.table("attendance").select("id").eq("employee_id", user_id).eq("date", today).execute()
+                    if not check.data:
+                        res = supabase.table("attendance").insert({
+                            "employee_id": user_id,
+                            "date": today,
+                            "clock_in": now_time,
+                            "org_id": request.org_id
+                        }).execute()
+                        data_context = f"SUCCESS: Clocked in at {now_time} on {today}."
+                    else:
+                        data_context = f"ERROR: You are already clocked in for today ({today})."
+
+                elif action == "clock_out":
+                    res = supabase.table("attendance").update({"clock_out": now_time}).eq("employee_id", user_id).eq("date", today).execute()
+                    if res.data:
+                        data_context = f"SUCCESS: Clocked out at {now_time}."
+                    else:
+                        data_context = "ERROR: No clock-in record found for today. Please clock in first."
+
+                elif action == "apply_leave":
+                    leave_data = {
+                        "employee_id": user_id,
+                        "from_date": params.get("from_date") or params.get("start_date") or today,
+                        "to_date": params.get("to_date") or params.get("end_date") or today,
+                        "reason": f"{params.get('type', 'Casual')}: {params.get('reason', 'Applied via Chat')}",
+                        "status": "pending",
+                        "org_id": request.org_id,
+                        "team_id": request.team_id
+                    }
+                    res = supabase.table("leaves").insert(leave_data).execute()
+                    if res.data:
+                        data_context = f"SUCCESS: Leave request submitted from {leave_data['from_date']} to {leave_data['to_date']}."
+                    else:
+                        data_context = "ERROR: Failed to submit leave request."
+
+                elif action == "post_announcement":
+                    ann_data = {
+                        "title": params.get("headline") or params.get("title") or "Announcement",
+                        "message": params.get("content") or params.get("message") or "",
+                        "event_for": params.get("target_audience") or "all",
+                        "org_id": request.org_id,
+                        "created_at": datetime.now().isoformat(),
+                        "event_date": today,
+                        "event_time": now_time,
+                        "location": "Broadcast"
+                    }
+                    res = supabase.table("announcements").insert(ann_data).execute()
+                    if res.data:
+                        data_context = f"SUCCESS: Announcement '{ann_data['title']}' has been posted to {ann_data['event_for']}."
+                    else:
+                        data_context = "ERROR: Failed to post announcement."
+                
+                elif action == "assign_task":
+                    a_name = params.get("assignee_name") or params.get("user_name")
+                    target_user_id = params.get("user_id") or params.get("assignee_id")
+                    
+                    # USER LOOKUP: If we have a name but no ID, search profiles
+                    if a_name and not target_user_id:
+                        logger.info(f"Looking up user ID for name: {a_name}")
+                        u_res = supabase.table("profiles").select("id, full_name").ilike("full_name", f"%{a_name}%").eq("org_id", request.org_id).execute()
+                        if u_res.data:
+                            target_user_id = u_res.data[0]["id"]
+                            a_name = u_res.data[0]["full_name"]
+                            logger.info(f"Found user: {a_name} ({target_user_id})")
+                    
+                    # Fallback to self ONLY if no target was mentioned at all
+                    if not target_user_id and not a_name:
+                        target_user_id = user_id
+                        a_name = "Self"
+
+                    if target_user_id:
+                        task_data = {
+                            "title": params.get("title") or "New Task",
+                            "description": params.get("description") or f"Assigned via Chat",
+                            "assigned_to": target_user_id,
+                            "assigned_to_name": a_name or "Team Member",
+                            "assigned_by": user_id,
+                            "assigned_by_name": request.context.get("name") if request.context else "Manager",
+                            "status": "pending",
+                            "priority": params.get("priority", "medium"),
+                            "due_date": params.get("due_date"),
+                            "org_id": org_id or request.org_id,
+                            "project_id": project_id or request.project_id,
+                            "allocated_hours": 8,
+                            "lifecycle_state": "requirement_refiner",
+                            "sub_state": "in_progress"
+                        }
+                        try:
+                            res = supabase.table("tasks").insert(task_data).execute()
+                            if res.data:
+                                data_context = f"SUCCESS: Task '{task_data['title']}' has been assigned to {a_name}."
+                            else:
+                                err_info = getattr(res, 'error', 'Unknown database error')
+                                data_context = f"ERROR: Database rejected the request. Details: {err_info}.\n\nHELP: To ensure success, please include the task title and assignee name clearly. Example: 'Assign task [Title] to [Name] with priority [High/Medium] and deadline [Date/Next Monday]'."
+                        except Exception as e:
+                            logger.error(f"Supabase Insert Error: {e}")
+                            data_context = f"ERROR: Database rejected the task assignment. Technical Reason: {str(e)}"
+                    else:
+                        data_context = f"ERROR: I couldn't find a user named '{a_name}' to assign the task to in this organization.\n\nHELP: Try using the teammate's full name as it appears in the system."
+
+                elif action == "update_task_status":
+                    t_title = params.get("title") or params.get("task_name")
+                    new_status = params.get("status") or "completed"
+                    if t_title:
+                        # Find task by title
+                        find_res = supabase.table("tasks").select("id").ilike("title", f"%{t_title}%").eq("org_id", request.org_id).execute()
+                        if find_res.data:
+                            task_id = find_res.data[0]["id"]
+                            res = supabase.table("tasks").update({"status": new_status}).eq("id", task_id).execute()
+                            data_context = f"SUCCESS: Status of task '{t_title}' updated to {new_status}."
+                        else:
+                            data_context = f"ERROR: Could not find any task matching '{t_title}'."
+                    else:
+                        data_context = "ERROR: No task title provided for status update."
+                
+                else:
+                    data_context = f"ACTION_PREPARED: The action '{action}' is ready for integration."
+                
+            except Exception as e:
+                logger.error(f"Error performing {action}: {e}")
+                data_context = f"ERROR: Failed to perform {action} due to a system error."
+
+        # --- DATA FETCHING (Enhanced for ALL Roles) ---
+        elif action == "get_tasks" or "task" in query.lower():
             try:
                 t_query = supabase.table("tasks").select("title, status, due_date, assigned_to_name")
                 
@@ -326,43 +506,74 @@ async def slm_chat(request: SLMQueryRequest):
                 if "team" not in query.lower():
                      a_query = a_query.eq("employee_id", user_id)
                 
-                recs = a_query.order("date", desc=True).limit(5).execute().data
+                recs = a_query.order("date", desc=True).limit(100).execute().data
                 
                 if recs:
-                    att_list = "\n".join([f"- {r.get('date')}: In {r.get('clock_in')} - Out {r.get('clock_out')}" for r in recs])
-                    data_context = f"Here are the attendance records:\n{att_list}"
+                    present_count = len([r for r in recs if r.get('clock_in')])
+                    att_list = "\n".join([f"- {r.get('date')}: In {r.get('clock_in')}, Out {r.get('clock_out') or 'Still In'}" for r in recs[:10]])
+                    data_context = f"ATTENDANCE_SUMMARY:\n- Total Days Present: {present_count}\n\nRecent History:\n{att_list}"
                 else:
                     data_context = "No attendance records found."
             except Exception as e:
                 data_context = f"Error fetching attendance: {e}"
 
-        # 3. LEAVES (New)
-        elif action == "get_pending_leaves" or "leave" in query.lower():
+        # 4. HIRING / JOBS (New)
+        elif action in ["get_hiring_overview", "get_jobs", "get_candidates"]:
+            # Basic dummy data for simulation testing
+            if action == "get_hiring_overview":
+                data_context = "Hiring Pipeline: 12 Active Jobs, 45 Candidates in Review, 5 Interiews today."
+            elif action == "get_jobs":
+                data_context = "Active Jobs: Senior React dev, HR Specialist, Project Manager."
+            else:
+                data_context = "Top Candidates: Alice (Senior Dev), Bob (Designer)."
+ 
+        # 3. LEAVES & BALANCE (Enhanced)
+        elif action in ["get_pending_leaves", "get_leave_balance"] or any(w in query.lower() for w in ["leave", "allowance", "remains", "balance"]):
             try:
-                l_query = supabase.table("leaves").select("from_date, to_date, reason, status, employee_id") # Join with profile to get name if possible, or just ID
+                # Always fetch profile balance first for context
+                p_resp = supabase.table("profiles").select("leaves_remaining, monthly_leave_quota, leaves_taken_this_month").eq("id", user_id).execute()
+                profile = p_resp.data[0] if p_resp.data else None
+                logger.info(f"📊 Profile fetched for {user_id}: {profile}")
+                
+                # Fetch leave requests
+                l_query = supabase.table("leaves").select("from_date, to_date, reason, status, employee_id")
                 
                 if "team" not in query.lower() and "everyone" not in query.lower():
                     l_query = l_query.eq("employee_id", user_id)
                 
                 leaves = l_query.order("from_date", desc=True).limit(10).execute().data
                 
+                # Format Balance (Very Explicit for LLM)
+                balance_str = ""
+                if profile:
+                    rem = profile.get('leaves_remaining', 0)
+                    quota = profile.get('monthly_leave_quota', 0)
+                    taken = profile.get('leaves_taken_this_month', 0)
+                    balance_str = f"USER_LEAVE_BALANCE_DATA:\n- Available Allowance: {rem} days\n- Monthly Quota: {quota} days\n- Leaves Taken This Month: {taken} days\n"
+
                 if leaves:
                     l_list = "\n".join([f"- {l.get('reason')} ({l.get('from_date')} to {l.get('to_date')}) - Status: {l.get('status')}" for l in leaves])
-                    data_context = f"Here are the leave records:\n{l_list}"
+                    data_context = f"{balance_str}\nRECENT_LEAVE_HISTORY_DATA:\n{l_list}"
                 else:
-                     data_context = "No leave records found."
+                    data_context = f"{balance_str}\nRECENT_LEAVE_HISTORY_DATA: None found."
             except Exception as e:
                 data_context = f"Error fetching leaves: {e}"
         
-        # Generate a friendly response WITH DATA
-        response_prompt = """You are a helpful workplace assistant. 
-        IMPORTANT: The CONTEXT DATA contains tasks for the ENTIRE PROJECT.
-        1. If the user asks for "my tasks", filter ONLY tasks Assigned to the user (User ID or Name).
-        2. If the user asks for "Tasks of [Name]", filter ONLY tasks Assigned to [Name].
-        3. If the user asks for "Pending", DO NOT show tasks with Status: completed.
-        4. Respond naturally and accurately based STRICTLY on the filtered data."""
+        response_prompt = f"""You are a professional workplace assistant.
+        CURRENT USER: {request.user_id} (Role: {request.user_role})
+        DETECTED ACTION: {action}
+        
+        IMPORTANT: 
+        1. ALWAYS start your response by clearly stating the action you have detected and are performing (e.g. "I've detected that you want to assign a task...").
+        2. The CONTEXT DATA contains the result of your action (SUCCESS/ERROR) or history records found in the database.
+        3. Respond naturally and accurately based on the data provided. 
+        4. If you see "SUCCESS", confirm to the user that the action was completed.
+        5. IF AND ONLY IF THERE IS NO RELEVANT DATA AT ALL in the CONTEXT DATA for the specific question, respond EXACTLY with: "NO_DATA_FOUND_IN_DB" followed by a short explanation of what you looked for.
+        6. If you see "USER_LEAVE_BALANCE_DATA", use it to answer balance/allowance questions. """
         if data_context:
             response_prompt += f"\n\nCONTEXT DATA:\n{data_context}\n\nUse this data to answer the user's question accurately."
+        else:
+            response_prompt += "\n\nCONTEXT DATA: No specific records found in database."
 
         friendly_response = together_client.chat.completions.create(
             model="meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo",
@@ -505,19 +716,75 @@ Role: {user_role}
 Project: {project_name}
 """
 
-# System prompt for Orchestrator
 ORCHESTRATOR_SYSTEM_PROMPT = """You are an intelligent router for the TalentOps ecosystem.
 Your job is to analyze the user's query and route it to the correct backend system.
 
-Available Systems:
-1. "slm" (Small Language Model / Database): Use this for SPECIFIC DATA queries about the user, their tasks, attendance, leaves, projects, or team members.
-   - Examples: "Show my tasks", "Am I late?", "Who is in my team?", "My leave balance", "Assign task to Alice".
-2. "rag" (Retrieval Augmented Generation): Use this for GENERAL POLICY, documentation, handbooks, or "how-to" questions.
-   - Examples: "What is the leave policy?", "How to submit expenses?", "Read the vacation rules".
-3. "llm" (Large Language Model): Use this for GENERAL CONVERSATION, drafting emails, creative writing, or complex reasoning that doesn't need specific database or document access.
-   - Examples: "Write a polite email", "Summarize this text", "What is the capital of France?"
+Output strictly a JSON object: {"system": "slm" | "rag" | "llm", "reason": "short explanation"}
 
-Output strictly a JSON object: {"system": "slm" | "rag" | "llm", "reason": "short explanation"}"""
+GUIDELINES:
+1. "slm": Use for:
+   - USER DATA: "my tasks", "my attendance", "my balance", "team attendance".
+   - PERSONAL ACTIONS: "Clock me in", "Clock me out", "Apply for 2 days leave".
+   - ADMINISTRATIVE ACTIONS: "Approve Alice's leave", "Assign task to Bob", "Post announcement", "Broadcast to team".
+   - MANAGEMENT ACTIONS: "Create project X", "Update project status to Active", "Add user to project".
+   - HIRING ACTIONS: "Show hiring overview", "Get active jobs", "Candidate shortlist".
+   - DATABASE QUERIES: "Who is in my team?", "List my completed tasks", "Check team status".
+   - CRITICAL: Anything involving "performing" an action, "posting", "creating", or fetching specific records.
+
+2. "rag": Use for:
+   - DOCUMENT CONTENT: "What does the SLM Test Doc say?", "Information from project document".
+   - COMPANY POLICIES: "What is the leave policy?", "Holiday calendar", "Expense regulations".
+   - KNOWLEDGE BASE: "How to apply for leave?", "Guide for timesheets".
+   - If the query mentions a specific document by name, ALWAYS use RAG.
+
+3. "llm": Use ONLY for general greetings ("hello", "how are you"), casual chat, or help drafting generic text.
+"""
+
+# Keywords that suggest RAG (Document & Policy Queries)
+RAG_KEYWORDS = [
+    "policy guide", "handbook", "procedure manual", "holiday rules", "expense policy", 
+    "hr guide", "what is the policy", "regulations", "company guidelines", "sop",
+    "standard operating procedure", "compliance", "code of conduct", "employee manual",
+    "benefits guide", "onboarding guide", "training material", "project documentation",
+    "technical specs", "requirements document", "what does the document say",
+    "read the policy", "check the handbook", "according to the manual"
+]
+
+# Keywords that suggest SLM (Actions & Data Queries for TalentOps)
+SLM_KEYWORDS = [
+    # Task Management
+    "assign task", "create task", "update task", "delete task", "my tasks", "task status",
+    "pending tasks", "completed tasks", "overdue tasks", "task deadline", "task priority",
+    
+    # Attendance & Time Tracking
+    "clock in", "clock out", "my attendance", "attendance history", "mark attendance",
+    "check in", "check out", "time log", "working hours", "late today", "am i late",
+    
+    # Leave Management
+    "apply leave", "request leave", "my leaves", "leave balance", "leave allowance",
+    "remaining leaves", "leave history", "cancel leave", "pending leave requests",
+    "approve leave", "reject leave", "sick leave", "casual leave", "vacation",
+    
+    # Team & People
+    "my team", "team members", "who is in my team", "team attendance", "team tasks",
+    "assigned to me", "assigned to", "team lead", "manager", "colleagues",
+    
+    # Announcements & Communication
+    "post announcement", "broadcast", "send message", "notify team", "announce",
+    "create announcement", "company announcement",
+    
+    # Projects
+    "create project", "update project", "project status", "my projects", "project members",
+    "add member", "remove member", "project deadline",
+    
+    # Hiring & Recruitment
+    "hiring overview", "job openings", "candidates", "applicants", "interview schedule",
+    "shortlist candidate", "recruitment status",
+    
+    # Performance & Reports
+    "my performance", "team performance", "attendance report", "task report",
+    "productivity", "kpi", "metrics"
+]
 
 @app.post("/llm/query")
 @app.post("/api/llm/query")
@@ -576,9 +843,19 @@ async def orchestrate_query(request: OrchestratorRequest):
     logger.info(f"{'='*50}\n")
 
     try:
+        # --- 0. EXTRACT CONTEXT (CRITICAL FIX) ---
+        # If IDs are not top-level, check if they are inside the 'context' dictionary
+        if request.context:
+            if not request.user_id:
+                request.user_id = request.context.get("user_id")
+            if not request.project_id:
+                request.project_id = request.context.get("project_id")
+            if not request.org_id:
+                request.org_id = request.context.get("org_id")
+
         # 0. Fetch User Context (Personalization)
         user_context = {}
-        if request.user_id:
+        if request.user_id and request.user_id != 'guest':
             user_context = await fetch_user_context(request.user_id)
             logger.info(f"Loaded context for user {request.user_id}: {user_context.get('name')}")
         
@@ -594,11 +871,15 @@ async def orchestrate_query(request: OrchestratorRequest):
 
         target_system = None
         
-        # [FORCE OVERRIDE] Document queries should always go to RAG
-        rag_keywords = ["doc", "document", "policy", "handbook", "guide", "manual", "rule", "pdf"]
-        if any(k in request.query.lower() for k in rag_keywords):
+        # Priority 1: Action Overrides (SLM)
+        if any(k in request.query.lower() for k in SLM_KEYWORDS):
+            target_system = "slm"
+            logger.info("⚡ FORCING ROUTING TO [slm] due to Action Keywords.")
+            
+        # Priority 2: Knowledge Overrides (RAG)
+        elif any(k in request.query.lower() for k in RAG_KEYWORDS):
             target_system = "rag"
-            logger.info("⚡ FORCING ROUTING TO [rag] due to keywords.")
+            logger.info("⚡ FORCING ROUTING TO [rag] due to Knowledge Keywords.")
             
         # 2. If no override, use LLM Router
         if not target_system:
@@ -627,15 +908,40 @@ async def orchestrate_query(request: OrchestratorRequest):
                 query=request.query,
                 user_id=request.user_id,
                 project_id=request.project_id,
-                user_role=user_context.get("role", "employee"), # Pass role!
+                org_id=request.org_id,
+                user_role=user_context.get("role", "employee"), 
                 context=slm_context
             )
             slm_resp = await slm_chat(slm_req)
             
+            slm_text = slm_resp.response if hasattr(slm_resp, 'response') else str(slm_resp)
+            
+            # --- HYBRID FALLBACK ---
+            # If SLM says "NO_DATA_FOUND_IN_DB" and the query might be document-related, try RAG
+            if "NO_DATA_FOUND_IN_DB" in slm_text:
+                logger.info("⚠️ SLM returned NO_DATA. Attempting RAG fallback...")
+                if request.org_id:
+                    rag_req = RAGQueryRequest(
+                        question=request.query,
+                        org_id=request.org_id,
+                        project_id=request.project_id
+                    )
+                    rag_resp = await rag_query(rag_req)
+                    
+                    # If RAG found something meaningful (simple heuristic)
+                    if rag_resp and "answer" in rag_resp and len(rag_resp["answer"]) > 50:
+                         logger.info("✅ RAG fallback SUCCESSFUL.")
+                         return {
+                            "system": "rag-fallback",
+                            "response": rag_resp.get("answer"),
+                            "sources": rag_resp.get("sources"),
+                            "action": "chat"
+                         }
+            
             result = {
                 "system": "slm",
-                "response": slm_resp.response if hasattr(slm_resp, 'response') else str(slm_resp), 
-                "action": "chat" # FORCE CHAT ACTION GLOBALLY
+                "response": slm_text, 
+                "action": "chat" 
             }
             
             logger.info(f"📤 SENDING RESPONSE TO FRONTEND: {result}")
@@ -735,6 +1041,41 @@ def get_embeddings(texts: List[str]) -> List[List[float]]:
         logger.error(f"Embedding Error: {e}")
         return []
 
+def parse_file_from_url(url: str) -> str:
+    """Supports PDF, DOCX, TXT"""
+    if not url: return ""
+    try:
+        logger.info(f"Downloading for RAG: {url}")
+        resp = requests.get(url, timeout=30)
+        resp.raise_for_status()
+        
+        content_type = resp.headers.get('Content-Type', '').lower()
+        url_lower = url.lower()
+        file_stream = io.BytesIO(resp.content)
+
+        if url_lower.endswith('.pdf') or 'pdf' in content_type:
+            reader = PyPDF2.PdfReader(file_stream)
+            text = ""
+            for page in reader.pages:
+                text += (page.extract_text() or "") + "\n"
+            return text
+        
+        elif url_lower.endswith('.docx') or 'wordprocessingml' in content_type:
+            if DocxDocument is None:
+                logger.warning("python-docx not installed. Skipping DOCX.")
+                return ""
+            doc = DocxDocument(file_stream)
+            return "\n".join([p.text for p in doc.paragraphs])
+            
+        else:
+            try:
+                return resp.content.decode('utf-8')
+            except:
+                return resp.content.decode('latin-1', errors='ignore')
+    except Exception as e:
+        logger.error(f"File Parse Error: {e}")
+        return ""
+
 @app.post("/rag/ingest")
 @app.post("/docs/ingest")
 async def rag_ingest(request: RAGIngestRequest):
@@ -747,12 +1088,30 @@ async def rag_ingest(request: RAGIngestRequest):
         if not org_id or not doc_id:
             return {"success": False, "message": "Missing org_id or doc_id"}
         
-        full_text = request.text or ""
+        # 1. Extract text from URL if provided
+        file_text = ""
+        if request.file_url:
+            file_text = parse_file_from_url(request.file_url)
+            
+        full_text = (request.text or "") + "\n\n" + file_text
+        full_text = full_text.strip()
         
-        if len(full_text.strip()) < 5:
-            return {"success": False, "message": "Text content too short"}
+        if len(full_text) < 5:
+            return {"success": False, "message": "Text content too short or empty mapping"}
         
-        # Chunk and embed
+        # 2. Upsert parent document in 'documents' table
+        try:
+             supabase.table("documents").insert({
+                 "id": doc_id,
+                 "org_id": org_id,
+                 "project_id": project_id,
+                 "title": request.metadata.get("title", "Uploaded Document")
+             }).execute()
+        except Exception as e:
+             # Might fail if already exists, that's fine
+             logger.info(f"Note: Document parent entry check: {e}")
+
+        # 3. Chunk and embed
         chunks = chunk_text(full_text)
         embeddings = get_embeddings(chunks)
         
@@ -788,39 +1147,89 @@ async def rag_ingest(request: RAGIngestRequest):
 async def rag_query(request: RAGQueryRequest):
     """Query RAG system"""
     try:
-        # 1. Get embedding for the question
-        q_emb = get_embeddings([request.question])
-        if not q_emb:
-            return {"answer": "Failed to process question", "sources": []}
-        
-        query_vector = q_emb[0]
-        
-        # 2. Search in Supabase (Vector Search)
-        params = {
-            "query_embedding": query_vector,
-            "match_threshold": 0.5, # Adjust as needed
-            "match_count": 5,
-            "filter": {"org_id": request.org_id} # Removed strict project_id filter to allow org-wide docs
-        }
-        
-        rpc_resp = supabase.rpc("match_documents", params).execute()
-        
-        context_text = ""
-        sources = []
-        
-        if rpc_resp.data:
-            for item in rpc_resp.data:
-                context_text += f"---\n{item['content']}\n"
-                # If we had document titles, we would add them here. 
-                # For now just using ID or part of content
-                sources.append(item['id'])
-        
-        if not context_text:
-             context_text = "No relevant documents found in the database."
+        # 1. Fetch Document Metadata for title matching and precise filtering
+        doc_filters = {}
+        all_doc_map = {}
+        try:
+            url = f"{SUPABASE_URL}/rest/v1/documents?org_id=eq.{request.org_id}&select=id,title"
+            r = requests.get(url, headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"})
+            if r.status_code == 200:
+                all_docs = r.json()
+                # Sort by title length descending to match longest (most specific) title first
+                all_docs.sort(key=lambda x: len(x.get('title', '')), reverse=True)
+                
+                q_lower = request.question.lower()
+                for d in all_docs:
+                    title = d.get('title', '')
+                    all_doc_map[d['id']] = title
+                    if title and title.lower() in q_lower:
+                        doc_filters["document_id"] = d['id']
+                        logger.info(f"Detected document mention: '{title}'")
+                        break # Found the most specific match
+        except Exception as e:
+            logger.error(f"Error fetching existing doc metadata: {e}")
 
-        # 3. Generate answer using Together AI (Llama 3)
-        prompt = f"""You are a helpful assistant. Answer the user's question based ONLY on the following context.
-If the context doesn't contain the answer, say "I couldn't find that information in the documents."
+        # 2. Strategy: Direct Fetch vs Vector Search
+        target_doc_id = doc_filters.get("document_id")
+        final_matches = []
+        
+        if target_doc_id:
+            logger.info(f"Directly fetching chunks for Document: {target_doc_id}")
+            # Fetch all chunks for this specific document
+            url = f"{SUPABASE_URL}/rest/v1/document_chunks?document_id=eq.{target_doc_id}&select=content,document_id"
+            r = requests.get(url, headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"})
+            if r.status_code == 200:
+                chunks = r.json()
+                logger.info(f"Retrieved {len(chunks)} shards from document {target_doc_id}")
+                for c in chunks:
+                    final_matches.append({
+                        "id": c.get('document_id'),
+                        "content": c.get('content')
+                    })
+            
+        # If no specific doc was mentioned OR direct fetch failed, use Vector Search
+        if not final_matches:
+            q_emb = get_embeddings([request.question])
+            if q_emb:
+                query_vector = q_emb[0]
+                params = {
+                    "query_embedding": query_vector,
+                    "match_threshold": 0.01, 
+                    "match_count": 20,
+                    "filter": {"org_id": request.org_id}
+                }
+                rpc_resp = supabase.rpc("match_documents", params)
+                matches = rpc_resp.data if rpc_resp.data else []
+                for m in matches:
+                    final_matches.append({
+                        "id": m.get('id'), # In RPC result, 'id' is the parent document ID
+                        "content": m.get('content')
+                    })
+            else:
+                return {"answer": "Failed to generate embedding", "sources": []}
+
+        # 4. Format context with titles
+        context_text = ""
+        unique_sources = []
+        
+        # Limit to 15 chunks to avoid overwhelming context window
+        for item in final_matches[:15]:
+            d_id = item.get('id')
+            title = all_doc_map.get(d_id, "Unknown Document")
+            context_text += f"---\n[SOURCE: {title}]\n{item.get('content', '')}\n"
+            unique_sources.append(title)
+            
+        if not context_text:
+            context_text = "No relevant document sections were found in the database."
+
+        # 5. Generate Response
+        prompt = f"""You are a professional AI Analyst for TalentOps. 
+Answer the user's question based strictly on the provided document excerpts.
+
+IMPORTANT:
+- If sources are provided, name the document you got the answer from.
+- If you find section numbers (like 3.2, 5.1), report what they contain.
+- Be concise and factual.
 
 CONTEXT:
 {context_text}
@@ -832,15 +1241,15 @@ USER QUESTION:
         response = together_client.chat.completions.create(
             model="meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo",
             messages=[
-                {"role": "system", "content": "You are a helpful assistant."},
+                {"role": "system", "content": "You are a professional AI consultant."},
                 {"role": "user", "content": prompt}
             ],
-            temperature=0.3
+            temperature=0.1
         )
         
         return {
             "answer": response.choices[0].message.content,
-            "sources": sources
+            "sources": sorted(list(set(unique_sources)))
         }
         
     except Exception as e:
